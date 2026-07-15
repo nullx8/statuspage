@@ -312,9 +312,22 @@ export async function getDueMonitors(db: D1Database): Promise<Monitor[]> {
   return results ?? [];
 }
 
+// Anchored per-monitor on that monitor's own latest check rather than the wall clock: for an
+// actively-checked monitor the latest check is effectively "now", but for a paused monitor (which
+// stops accumulating checks) a wall-clock cutoff would keep eating into the frozen display window
+// (see the anchor comment in getMonitorStatus) and blank out historical cells the longer the pause
+// lasts. Anchoring on MAX(checked_at) per monitor keeps exactly the last `retentionDays` of that
+// monitor's own history regardless of how long it's been paused.
 export async function pruneOldChecks(db: D1Database, retentionDays = HISTORY_DAYS): Promise<void> {
   await db
-    .prepare(`DELETE FROM checks WHERE checked_at < datetime('now', '-' || ? || ' days')`)
+    .prepare(
+      `DELETE FROM checks
+       WHERE checked_at < (
+         SELECT datetime(MAX(c2.checked_at), '-' || ? || ' days')
+         FROM checks c2
+         WHERE c2.monitor_id = checks.monitor_id
+       )`
+    )
     .bind(retentionDays)
     .run();
 }
