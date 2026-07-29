@@ -207,12 +207,36 @@ app.post("/api/monitors/:id/seed-history", requireAdmin, async (c) => {
   return c.json({ ok: true });
 });
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// A single failed check is often a transient blip between the Worker and the target rather than
+// a real outage. Before recording a down transition (and firing an alert off it), re-run the
+// check once after a short delay and trust that result instead. Only bother when the failure
+// would actually flip the monitor's recorded state (previousSuccess !== false) -- re-verifying
+// every failed check on an already-down monitor would just add wall time each tick for no
+// benefit, since no alert fires and nothing about the recorded state changes either way. Workers
+// only bill active CPU time, not time spent waiting on the delay/fetch, so this doesn't eat into
+// the CPU limit -- it just makes this particular scheduled invocation take longer in wall time.
+const RECHECK_DELAY_MS = 10_000;
+
 async function runDueChecks(env: Env): Promise<void> {
   const due = await getDueMonitors(env.DB);
   await Promise.allSettled(
     due.map(async (monitor) => {
       const previousSuccess = await getLastCheckSuccess(env.DB, monitor.id);
-      const result = await runCheck(monitor);
+      let result = await runCheck(monitor);
+      if (!result.success && previousSuccess !== false) {
+        console.log(`[recheck] monitor ${monitor.id} (${monitor.name}) first attempt failed: ${result.error}; rechecking in ${RECHECK_DELAY_MS}ms`);
+        await sleep(RECHECK_DELAY_MS);
+        result = await runCheck(monitor);
+        console.log(
+          `[recheck] monitor ${monitor.id} (${monitor.name}) recheck ${
+            result.success ? "succeeded — suppressing down alert" : `still failing (${result.error}) — confirming down`
+          }`
+        );
+      }
       await insertCheck(env.DB, monitor.id, result);
       if (result.success) await clearIgnoredIfUp(env.DB, monitor.id);
 
