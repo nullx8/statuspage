@@ -319,17 +319,34 @@ export async function getDueMonitors(db: D1Database): Promise<Monitor[]> {
 // lasts. Anchoring on MAX(checked_at) per monitor keeps exactly the last `retentionDays` of that
 // monitor's own history regardless of how long it's been paused.
 export async function pruneOldChecks(db: D1Database, retentionDays = HISTORY_DAYS): Promise<void> {
-  await db
-    .prepare(
-      `DELETE FROM checks
-       WHERE checked_at < (
-         SELECT datetime(MAX(c2.checked_at), '-' || ? || ' days')
-         FROM checks c2
-         WHERE c2.monitor_id = checks.monitor_id
-       )`
-    )
-    .bind(retentionDays)
-    .run();
+  // Avoid a DELETE with a correlated subquery: that form re-derives "this monitor's
+  // MAX(checked_at)" once per row in `checks` via a full-table scan, reading on the order of the
+  // whole table's size on every call. Instead, look up each monitor's own newest check with a
+  // `LIMIT 1` against idx_checks_monitor_time (monitor_id, checked_at DESC) -- an O(1) index seek
+  // per monitor, not a table scan -- then delete per monitor with an indexed range. Cost stays
+  // proportional to monitor count + rows actually expiring, not total table size.
+  const { results: monitors } = await db.prepare(`SELECT id FROM monitors`).all<{ id: number }>();
+  if (!monitors?.length) return;
+
+  const latestStmt = db.prepare(
+    `SELECT checked_at FROM checks WHERE monitor_id = ? ORDER BY checked_at DESC LIMIT 1`
+  );
+  const latestResults = await db.batch(monitors.map((m) => latestStmt.bind(m.id)));
+
+  const deleteStmt = db.prepare(`DELETE FROM checks WHERE monitor_id = ? AND checked_at < ?`);
+  const deletes = monitors
+    .map((m, i) => {
+      const latest = latestResults[i].results?.[0] as { checked_at: string } | undefined;
+      if (!latest) return null; // no checks yet for this monitor -- nothing to prune
+      // checked_at is stored as "YYYY-MM-DD HH:MM:SS" (UTC, no offset) -- parse/format it the
+      // same way seedMonitorHistory writes it, rather than interpolating a SQL date expression.
+      const cutoffMs = new Date(`${latest.checked_at.replace(" ", "T")}Z`).getTime() - retentionDays * 86_400_000;
+      const cutoff = new Date(cutoffMs).toISOString().slice(0, 19).replace("T", " ");
+      return deleteStmt.bind(m.id, cutoff);
+    })
+    .filter((s): s is D1PreparedStatement => s !== null);
+
+  if (deletes.length) await db.batch(deletes);
 }
 
 async function getUptimePct(

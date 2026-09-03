@@ -251,7 +251,10 @@ async function runDueChecks(env: Env): Promise<void> {
       }
     })
   );
-  await pruneOldChecks(env.DB);
+  // Pruning doesn't need minute-level precision -- retention is measured in days -- so only run
+  // it once per hour rather than on every cron tick, on top of the cheaper per-monitor query in
+  // pruneOldChecks itself.
+  if (new Date().getUTCMinutes() === 0) await pruneOldChecks(env.DB);
 }
 
 export default {
