@@ -258,9 +258,9 @@ async function runDueChecks(env: Env): Promise<void> {
   // pruneOldChecks itself.
   if (now.getUTCMinutes() === 0) {
     await pruneOldChecks(env.DB);
-    // Every 6 hours. Monitors already rolled up through yesterday are skipped without reading
-    // `checks`, so the extra runs are cheap and retry anything an earlier run missed.
-    if (now.getUTCHours() % 6 === 0) await advanceStatusSnapshot(env.DB);
+    // Once a day is enough: the snapshot only holds complete days. A missed run is caught up by
+    // the next one.
+    if (now.getUTCHours() === 0) await advanceStatusSnapshot(env.DB);
   }
 }
 

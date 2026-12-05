@@ -620,7 +620,7 @@ function upsertSnapshotStmt(db: D1Database) {
 }
 
 /**
- * Keeps status_snapshot current for every monitor, meant to run every 6 hours from the scheduled
+ * Keeps status_snapshot current for every monitor, meant to run once a day from the scheduled
  * handler (see runDueChecks). Deliberately does NOT re-scan each monitor's whole retention window
  * on every run — that was the original design here and it re-blew D1's daily row-read quota on
  * its own every few hours regardless of site traffic (see CLAUDE.md for the incident). Instead:
