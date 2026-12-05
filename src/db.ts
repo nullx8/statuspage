@@ -296,17 +296,25 @@ export async function insertCheck(
     .run();
 }
 
-/** Monitors that are enabled and whose check interval has elapsed since their last check. */
+/**
+ * Monitors that are enabled and whose check interval has elapsed since their last check. Uses a
+ * per-monitor correlated subquery (an indexed seek against idx_checks_monitor_time) rather than a
+ * `GROUP BY monitor_id` over the whole `checks` table -- the latter re-scans every row in the
+ * table on every single cron tick (every 1 minute, unconditionally, regardless of traffic or how
+ * many monitors are actually due), which turned out to be the real, dominant driver of the D1
+ * read-quota incidents documented in CLAUDE.md -- far more of the daily row-read budget than the
+ * request-driven queries those incidents were first attributed to.
+ */
 export async function getDueMonitors(db: D1Database): Promise<Monitor[]> {
   const { results } = await db
     .prepare(
       `SELECT m.* FROM monitors m
-       LEFT JOIN (
-         SELECT monitor_id, MAX(checked_at) AS last_checked
-         FROM checks GROUP BY monitor_id
-       ) c ON c.monitor_id = m.id
        WHERE m.enabled = 1
-         AND (c.last_checked IS NULL OR c.last_checked <= datetime('now', '-' || m.interval_minutes || ' minutes'))`
+         AND (
+           (SELECT checked_at FROM checks WHERE monitor_id = m.id ORDER BY checked_at DESC LIMIT 1) IS NULL
+           OR (SELECT checked_at FROM checks WHERE monitor_id = m.id ORDER BY checked_at DESC LIMIT 1)
+                <= datetime('now', '-' || m.interval_minutes || ' minutes')
+         )`
     )
     .all<Monitor>();
   return results ?? [];
@@ -471,25 +479,22 @@ interface LatestCheckRow {
   error: string | null;
 }
 
-/** Latest recorded check for every monitor in one pass, instead of one query per monitor. */
+/** Latest recorded check for every monitor in one pass, as an indexed per-monitor seek
+ * (idx_checks_monitor_time) rather than a GROUP BY MAX(id) scan of the whole `checks` table. */
 async function getLatestChecksBatch(db: D1Database): Promise<Map<number, LatestCheckRow>> {
   const { results } = await db
     .prepare(
-      `SELECT c.monitor_id, c.success, c.checked_at, c.response_time_ms, c.status_code, c.error
-       FROM checks c
-       JOIN (SELECT monitor_id, MAX(id) AS max_id FROM checks GROUP BY monitor_id) latest
-         ON latest.monitor_id = c.monitor_id AND latest.max_id = c.id`
+      `SELECT
+         m.id AS monitor_id,
+         (SELECT success FROM checks WHERE monitor_id = m.id ORDER BY checked_at DESC LIMIT 1) AS success,
+         (SELECT checked_at FROM checks WHERE monitor_id = m.id ORDER BY checked_at DESC LIMIT 1) AS checked_at,
+         (SELECT response_time_ms FROM checks WHERE monitor_id = m.id ORDER BY checked_at DESC LIMIT 1) AS response_time_ms,
+         (SELECT status_code FROM checks WHERE monitor_id = m.id ORDER BY checked_at DESC LIMIT 1) AS status_code,
+         (SELECT error FROM checks WHERE monitor_id = m.id ORDER BY checked_at DESC LIMIT 1) AS error
+       FROM monitors m`
     )
     .all<LatestCheckRow>();
-  return new Map((results ?? []).map((r) => [r.monitor_id, r]));
-}
-
-interface UptimeAggregate {
-  uptime24h: number | null;
-  uptime7d: number | null;
-  uptime30d: number | null;
-  uptime90d: number | null;
-  avgResponseMs: number | null;
+  return new Map((results ?? []).filter((r) => r.checked_at != null).map((r) => [r.monitor_id, r]));
 }
 
 function pct(up: number | null, total: number | null): number | null {
@@ -497,80 +502,214 @@ function pct(up: number | null, total: number | null): number | null {
   return Math.round(((up ?? 0) / total) * 10000) / 100;
 }
 
-/** Uptime %/avg-response for every monitor, anchored on "now", in one pass over `checks`.
- * Only valid for enabled monitors — paused monitors freeze their anchor on their last check
- * (see the comment in getMonitorStatus), so they're handled separately by the caller. */
-async function getUptimeAggregatesBatch(db: D1Database): Promise<Map<number, UptimeAggregate>> {
+interface Rolling24h {
+  uptime24h: number | null;
+  avgResponseMs: number | null;
+}
+
+/**
+ * Uptime %/avg-response over just the last 24h, for every monitor. Deliberately the only rolling
+ * window still computed from raw `checks` at request time -- everything older comes from the
+ * status_snapshot rollup (see advanceStatusSnapshot) since it can't change once the day is over.
+ *
+ * One correlated subquery per monitor rather than a single `GROUP BY monitor_id` over `checks` --
+ * the only index on `checks` is (monitor_id, checked_at DESC), so a query that filters by
+ * checked_at without also filtering by a specific monitor_id can't use it at all and silently
+ * degenerates into a full-table scan regardless of how narrow the time window looks. This shape
+ * (`WHERE monitor_id = m.id AND checked_at >= ...`) is exactly what that index serves: an indexed
+ * seek to the monitor's rows followed by a bounded range scan, not the whole table. This was the
+ * still-active cause of the D1 read-quota incident staying unresolved after the cron fix — see
+ * CLAUDE.md.
+ *
+ * Deliberately ONE such subquery per monitor, not four (total/up/resp_sum/resp_cnt each as their
+ * own correlated subquery) -- four separate subqueries means four separate index-seek-plus-range-
+ * scans over the *same* rows, i.e. 4x the read cost for no reason. json_object() folds all four
+ * aggregates into a single pass, parsed back out in JS below. That 4x (still fully indexed, still
+ * scoped to 24h, not the retention window) was still enough on its own to blow the daily cap under
+ * real traffic -- see CLAUDE.md. Only valid for enabled monitors — paused monitors freeze their
+ * anchor on their last check (see the comment in getMonitorStatus), so they're handled separately.
+ */
+async function getRolling24hBatch(db: D1Database): Promise<Map<number, Rolling24h>> {
   const { results } = await db
     .prepare(
       `SELECT
-         monitor_id,
-         SUM(CASE WHEN checked_at >= datetime('now', '-24 hours') THEN 1 ELSE 0 END) AS total_24h,
-         SUM(CASE WHEN checked_at >= datetime('now', '-24 hours') THEN success ELSE 0 END) AS up_24h,
-         SUM(CASE WHEN checked_at >= datetime('now', '-168 hours') THEN 1 ELSE 0 END) AS total_7d,
-         SUM(CASE WHEN checked_at >= datetime('now', '-168 hours') THEN success ELSE 0 END) AS up_7d,
-         SUM(CASE WHEN checked_at >= datetime('now', '-720 hours') THEN 1 ELSE 0 END) AS total_30d,
-         SUM(CASE WHEN checked_at >= datetime('now', '-720 hours') THEN success ELSE 0 END) AS up_30d,
-         SUM(CASE WHEN checked_at >= datetime('now', '-2160 hours') THEN 1 ELSE 0 END) AS total_90d,
-         SUM(CASE WHEN checked_at >= datetime('now', '-2160 hours') THEN success ELSE 0 END) AS up_90d,
-         SUM(CASE WHEN checked_at >= datetime('now', '-24 hours') AND response_time_ms IS NOT NULL THEN response_time_ms ELSE 0 END) AS resp_sum_24h,
-         SUM(CASE WHEN checked_at >= datetime('now', '-24 hours') AND response_time_ms IS NOT NULL THEN 1 ELSE 0 END) AS resp_cnt_24h
-       FROM checks
-       WHERE checked_at >= datetime('now', '-2160 hours')
-       GROUP BY monitor_id`
+         m.id AS monitor_id,
+         (SELECT json_object(
+            'total', COUNT(*),
+            'up', SUM(success),
+            'resp_sum', SUM(CASE WHEN response_time_ms IS NOT NULL THEN response_time_ms ELSE 0 END),
+            'resp_cnt', SUM(CASE WHEN response_time_ms IS NOT NULL THEN 1 ELSE 0 END)
+          )
+          FROM checks WHERE monitor_id = m.id AND checked_at >= datetime('now', '-24 hours')) AS agg
+       FROM monitors m`
     )
-    .all<{
-      monitor_id: number;
-      total_24h: number; up_24h: number;
-      total_7d: number; up_7d: number;
-      total_30d: number; up_30d: number;
-      total_90d: number; up_90d: number;
-      resp_sum_24h: number; resp_cnt_24h: number;
-    }>();
+    .all<{ monitor_id: number; agg: string }>();
 
-  const map = new Map<number, UptimeAggregate>();
+  const map = new Map<number, Rolling24h>();
   for (const r of results ?? []) {
+    const a = JSON.parse(r.agg) as { total: number; up: number | null; resp_sum: number | null; resp_cnt: number };
     map.set(r.monitor_id, {
-      uptime24h: pct(r.up_24h, r.total_24h),
-      uptime7d: pct(r.up_7d, r.total_7d),
-      uptime30d: pct(r.up_30d, r.total_30d),
-      uptime90d: pct(r.up_90d, r.total_90d),
-      avgResponseMs: r.resp_cnt_24h > 0 ? Math.round(r.resp_sum_24h / r.resp_cnt_24h) : null,
+      uptime24h: pct(a.up, a.total),
+      avgResponseMs: a.resp_cnt > 0 ? Math.round((a.resp_sum ?? 0) / a.resp_cnt) : null,
     });
   }
   return map;
 }
 
-/** Daily history for every monitor, anchored on "now", in one pass over `checks`. Only valid
- * for enabled monitors — see getUptimeAggregatesBatch. */
-async function getDailyHistoryBatch(
-  db: D1Database,
-  days: number
-): Promise<Map<number, Map<string, { total: number; up: number }>>> {
+/** Today's (UTC calendar day so far) total/up per monitor — the only slice of "today" that isn't
+ * yet in the status_snapshot rollup. One correlated subquery per monitor (via json_object, see
+ * getRolling24hBatch above) rather than two, for the same reason. */
+async function getTodayCountsBatch(db: D1Database): Promise<Map<number, { total: number; up: number }>> {
   const { results } = await db
     .prepare(
-      `SELECT monitor_id, date(checked_at) AS date, COUNT(*) AS total, SUM(success) AS up
-       FROM checks
-       WHERE checked_at >= datetime('now', '-' || ? || ' days')
-       GROUP BY monitor_id, date(checked_at)`
+      `SELECT
+         m.id AS monitor_id,
+         (SELECT json_object('total', COUNT(*), 'up', SUM(success))
+          FROM checks WHERE monitor_id = m.id AND checked_at >= date('now')) AS agg
+       FROM monitors m`
     )
-    .bind(days)
-    .all<{ monitor_id: number; date: string; total: number; up: number }>();
+    .all<{ monitor_id: number; agg: string }>();
+  return new Map(
+    (results ?? []).map((r) => {
+      const a = JSON.parse(r.agg) as { total: number; up: number | null };
+      return [r.monitor_id, { total: a.total, up: a.up ?? 0 }] as const;
+    })
+  );
+}
 
-  const map = new Map<number, Map<string, { total: number; up: number }>>();
+interface DaySnapshot {
+  date: string;
+  total: number;
+  up: number;
+}
+
+interface StatusSnapshotRow {
+  throughDate: string;
+  days: DaySnapshot[];
+}
+
+/** Reads the precomputed history_json rollup for every monitor that has one (see
+ * advanceStatusSnapshot). A monitor with no row yet (new, before the next periodic refresh)
+ * simply isn't in the returned map — the caller falls back to computing it directly. */
+async function getStatusSnapshotBatch(db: D1Database): Promise<Map<number, StatusSnapshotRow>> {
+  const { results } = await db
+    .prepare(`SELECT monitor_id, through_date, history_json FROM status_snapshot`)
+    .all<{ monitor_id: number; through_date: string; history_json: string }>();
+
+  const map = new Map<number, StatusSnapshotRow>();
   for (const r of results ?? []) {
-    if (!map.has(r.monitor_id)) map.set(r.monitor_id, new Map());
-    map.get(r.monitor_id)!.set(r.date, { total: r.total, up: r.up });
+    try {
+      map.set(r.monitor_id, { throughDate: r.through_date, days: JSON.parse(r.history_json) });
+    } catch {
+      // Corrupt/unexpected row -- treat as missing so the caller falls back to a live per-monitor
+      // computation for this one monitor instead of failing the whole status page over it.
+    }
   }
   return map;
 }
 
+function upsertSnapshotStmt(db: D1Database) {
+  return db.prepare(
+    `INSERT INTO status_snapshot (monitor_id, through_date, history_json, updated_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT (monitor_id) DO UPDATE SET
+       through_date = excluded.through_date,
+       history_json = excluded.history_json,
+       updated_at = excluded.updated_at`
+  );
+}
+
+/**
+ * Keeps status_snapshot current for every monitor, meant to run every 6 hours from the scheduled
+ * handler (see runDueChecks). Deliberately does NOT re-scan each monitor's whole retention window
+ * on every run — that was the original design here and it re-blew D1's daily row-read quota on
+ * its own every few hours regardless of site traffic (see CLAUDE.md for the incident). Instead:
+ *
+ *  - A monitor that already has a snapshot only needs the days since its last rollup added and
+ *    anything past retention evicted -- not a read of the whole window.
+ *  - A monitor with no snapshot yet (new, or never backfilled) gets a one-time full read of its
+ *    own history -- expensive-per-row same as before, but scoped to that one monitor rather than
+ *    a scan across every monitor's data, and it only happens once.
+ */
+export async function advanceStatusSnapshot(db: D1Database, retentionDays = HISTORY_DAYS): Promise<void> {
+  const { results: monitors } = await db.prepare(`SELECT id FROM monitors`).all<{ id: number }>();
+  const ids = (monitors ?? []).map((m) => m.id);
+  if (!ids.length) return;
+
+  const { results: snapRows } = await db
+    .prepare(`SELECT monitor_id, through_date, history_json FROM status_snapshot`)
+    .all<{ monitor_id: number; through_date: string; history_json: string }>();
+  const existing = new Map((snapRows ?? []).map((r) => [r.monitor_id, r]));
+
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString().slice(0, 10);
+  const upsert = upsertSnapshotStmt(db);
+  const statements: D1PreparedStatement[] = [];
+
+  for (const id of ids) {
+    const row = existing.get(id);
+    if (!row || row.through_date >= yesterday) continue; // already current, costs no `checks` reads
+
+    // Every complete day since the last rollup, so a missed run is caught up by the next one.
+    // Filtering on monitor_id keeps this an indexed range scan, not a full scan of `checks`.
+    const { results: dayRows } = await db
+      .prepare(
+        `SELECT date(checked_at) AS date, COUNT(*) AS total, SUM(success) AS up
+         FROM checks
+         WHERE monitor_id = ? AND checked_at >= date(?, '+1 day') AND checked_at < date('now')
+         GROUP BY date(checked_at)`
+      )
+      .bind(id, row.through_date)
+      .all<{ date: string; total: number; up: number }>();
+    // No checks -- most commonly a paused monitor. Leave its snapshot as-is: the frozen display
+    // anchors on the last real day in the array, so empty days must not be appended.
+    if (!dayRows?.length) continue;
+
+    let days: DaySnapshot[];
+    try {
+      days = JSON.parse(row.history_json);
+    } catch {
+      days = [];
+    }
+    days.push(...dayRows.map((r): DaySnapshot => ({ date: r.date, total: r.total, up: r.up ?? 0 })));
+    days = days.filter((d) => d.date >= cutoff);
+    statements.push(upsert.bind(id, yesterday, JSON.stringify(days)));
+  }
+
+  // One-time per-monitor backfill for anything without a snapshot row -- bounded to that single
+  // monitor's own checks, not a scan across every monitor, and it only runs until this succeeds
+  // once per monitor.
+  for (const id of ids.filter((i) => !existing.has(i))) {
+    const { results } = await db
+      .prepare(
+        `SELECT date(checked_at) AS date, COUNT(*) AS total, SUM(success) AS up
+         FROM checks
+         WHERE monitor_id = ? AND checked_at < date('now')
+         GROUP BY date(checked_at)`
+      )
+      .bind(id)
+      .all<{ date: string; total: number; up: number }>();
+    if (!results?.length) continue; // brand new monitor, no history to backfill yet
+    const days = results
+      .map((r): DaySnapshot => ({ date: r.date, total: r.total, up: r.up ?? 0 }))
+      .filter((d) => d.date >= cutoff);
+    statements.push(upsert.bind(id, yesterday, JSON.stringify(days)));
+  }
+
+  if (statements.length) await db.batch(statements);
+}
+
+/** `anchorDate` (YYYY-MM-DD) defaults to today -- pass a monitor's own last-active day instead to
+ * freeze the window there (paused monitors; see the anchor comment in getMonitorStatus and in
+ * getAllMonitorStatuses' disabled-monitor branch), so the display doesn't slide into blank days as
+ * the pause drags on. */
 function fillDailyHistory(
   byDate: Map<string, { total: number; up: number }>,
-  days: number
+  days: number,
+  anchorDate?: string
 ): DailyHistoryEntry[] {
   const history: DailyHistoryEntry[] = [];
-  const referenceDate = new Date();
+  const referenceDate = anchorDate ? new Date(`${anchorDate}T00:00:00Z`) : new Date();
   for (let i = days - 1; i >= 0; i--) {
     const d = new Date(referenceDate);
     d.setUTCDate(d.getUTCDate() - i);
@@ -587,28 +726,85 @@ function fillDailyHistory(
 }
 
 /**
- * Status for every monitor in a fixed number of queries regardless of monitor count. Enabled
- * monitors share a single "now" anchor and are served entirely from three batched queries; paused
- * monitors need their own frozen anchor (their last check time — see getMonitorStatus) and fall
- * back to the original per-monitor queries, but there are normally only a handful of those.
+ * Status for every monitor in a fixed number of *cheap* queries regardless of monitor count or
+ * retention window: every monitor with a snapshot row (see advanceStatusSnapshot) is served from
+ * it plus a live read of just today's checks and the last 24h — never a scan of the full retention
+ * window, for enabled *and* paused monitors alike (paused monitors freeze the anchor on their own
+ * last active day instead of today -- see the comment inline below -- rather than skip the cheap
+ * path entirely, which used to cost as much as the original per-request incident, just scoped to
+ * however many monitors happened to be paused instead of all of them; see CLAUDE.md). Only a
+ * monitor with no snapshot row yet (new, before the next periodic refresh picks it up) falls back
+ * to the original exact per-monitor computation -- normally rare and self-resolving within a day.
  */
 export async function getAllMonitorStatuses(db: D1Database): Promise<MonitorStatus[]> {
   const monitors = await listMonitors(db);
   if (monitors.length === 0) return [];
 
-  const [latestMap, aggMap, historyMap] = await Promise.all([
+  const [latestMap, rollingMap, todayMap, snapshotMap] = await Promise.all([
     getLatestChecksBatch(db),
-    getUptimeAggregatesBatch(db),
-    getDailyHistoryBatch(db, HISTORY_DAYS),
+    getRolling24hBatch(db),
+    getTodayCountsBatch(db),
+    getStatusSnapshotBatch(db),
   ]);
+
+  const todayDate = new Date().toISOString().slice(0, 10);
 
   return Promise.all(
     monitors.map(async (monitor) => {
-      if (!monitor.enabled) return getMonitorStatus(db, monitor);
+      const snapshot = snapshotMap.get(monitor.id);
+      if (!snapshot) return getMonitorStatus(db, monitor); // no snapshot yet (new monitor) -- rare
+
+      const byDate = new Map(snapshot.days.map((d): [string, { total: number; up: number }] => [
+        d.date,
+        { total: d.total, up: d.up },
+      ]));
+
+      // A disabled (paused) monitor gets no new checks (getDueMonitors skips it), so its stats are
+      // frozen and never change -- recomputing them from raw `checks` on every single request (the
+      // original per-monitor getMonitorStatus fallback) was just as expensive as the bug this whole
+      // file exists to fix, just scoped to one monitor instead of all of them, and it doesn't scale
+      // with how many monitors happen to be paused. Anchor on the monitor's own last day with data
+      // instead of today, same as getMonitorStatus does with checked_at -- otherwise the window
+      // would slide forward and blank out the display the longer the pause lasts.
+      const anchorDate = monitor.enabled
+        ? todayDate
+        : snapshot.days.length
+          ? snapshot.days[snapshot.days.length - 1].date
+          : todayDate;
+      if (monitor.enabled) {
+        const today = todayMap.get(monitor.id) ?? { total: 0, up: 0 };
+        const todaySoFar = byDate.get(todayDate) ?? { total: 0, up: 0 };
+        byDate.set(todayDate, { total: todaySoFar.total + today.total, up: todaySoFar.up + today.up });
+      }
+
+      const history = fillDailyHistory(byDate, HISTORY_DAYS, anchorDate);
+      const windowPct = (days: number): number | null => {
+        const window = history.slice(HISTORY_DAYS - days);
+        const total = window.reduce((sum, d) => sum + d.total, 0);
+        const up = window.reduce((sum, d) => sum + d.up, 0);
+        return pct(up, total);
+      };
 
       const latest = latestMap.get(monitor.id) ?? null;
-      const agg = aggMap.get(monitor.id);
-      const history = fillDailyHistory(historyMap.get(monitor.id) ?? new Map(), HISTORY_DAYS);
+
+      let uptime24h: number | null;
+      let avgResponseMs: number | null;
+      if (monitor.enabled) {
+        const rolling = rollingMap.get(monitor.id);
+        uptime24h = rolling?.uptime24h ?? null;
+        avgResponseMs = rolling?.avgResponseMs ?? null;
+      } else {
+        // Frozen: approximate "last 24h" with the monitor's last active day, and read the actual
+        // average response time for just that one day -- bounded to one monitor's one day of
+        // checks (indexed, cheap), not a rolling window recomputed against the live clock.
+        const frozenDay = byDate.get(anchorDate);
+        uptime24h = frozenDay ? pct(frozenDay.up, frozenDay.total) : null;
+        const avgRow = await db
+          .prepare(`SELECT AVG(response_time_ms) AS avg_ms FROM checks WHERE monitor_id = ? AND checked_at >= ? AND checked_at < date(?, '+1 day')`)
+          .bind(monitor.id, anchorDate, anchorDate)
+          .first<{ avg_ms: number | null }>();
+        avgResponseMs = avgRow?.avg_ms != null ? Math.round(avgRow.avg_ms) : null;
+      }
 
       return {
         monitor,
@@ -621,11 +817,11 @@ export async function getAllMonitorStatuses(db: D1Database): Promise<MonitorStat
               error: latest.error,
             }
           : null,
-        uptime24h: agg?.uptime24h ?? null,
-        uptime7d: agg?.uptime7d ?? null,
-        uptime30d: agg?.uptime30d ?? null,
-        uptime90d: agg?.uptime90d ?? null,
-        avgResponseMs: agg?.avgResponseMs ?? null,
+        uptime24h,
+        uptime7d: windowPct(7),
+        uptime30d: windowPct(30),
+        uptime90d: windowPct(90),
+        avgResponseMs,
         history,
       };
     })

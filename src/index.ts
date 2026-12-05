@@ -10,6 +10,7 @@ import {
   insertCheck,
   listMonitors,
   pruneOldChecks,
+  advanceStatusSnapshot,
   getLatestHostStatuses,
   seedMonitorHistory,
   setIgnored,
@@ -251,10 +252,16 @@ async function runDueChecks(env: Env): Promise<void> {
       }
     })
   );
+  const now = new Date();
   // Pruning doesn't need minute-level precision -- retention is measured in days -- so only run
   // it once per hour rather than on every cron tick, on top of the cheaper per-monitor query in
   // pruneOldChecks itself.
-  if (new Date().getUTCMinutes() === 0) await pruneOldChecks(env.DB);
+  if (now.getUTCMinutes() === 0) {
+    await pruneOldChecks(env.DB);
+    // Every 6 hours. Monitors already rolled up through yesterday are skipped without reading
+    // `checks`, so the extra runs are cheap and retry anything an earlier run missed.
+    if (now.getUTCHours() % 6 === 0) await advanceStatusSnapshot(env.DB);
+  }
 }
 
 export default {
