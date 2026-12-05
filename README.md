@@ -15,7 +15,7 @@ However in this specific application, Cloudflare workers come with the unique **
 
 As long you stay below the limits, where the only true limit to worry about is the CPU time,
 long waiting times and large monitor count can cause some hangups, wich will lead to long CPU times,
-the [batching](https://github.com/Enfoid/statuspage/commit/eb6d042b5d0afda27a7aefbb3cc55f1708c8ff00) fixed most of it, so you should be good for about 50+ Monitors.
+the [batching](https://github.com/nullx8/statuspage/commit/bd298036004ef3fbcee262a4b36acf481e2e291f) fixed most of it, so you should be good for about 50+ Monitors.
 
 ## Summary
 Internal uptime/status tracker that runs entirely on Cloudflare Workers (public status page +
@@ -214,7 +214,7 @@ complete that flow, authenticate with a scoped API token instead:
 
 **Alternative: Cloudflare Git integration ("Workers Builds")** — if you'd rather have Cloudflare
 auto-deploy on every push, connect this repo from the dashboard: **Workers & Pages → statuspage →
-Settings → Builds → Connect**, then install the Cloudflare GitHub App against `Enfoid/statuspage`.
+Settings → Builds → Connect**, then install the Cloudflare GitHub App against `nullx8/statuspage`.
 That setup step requires a browser (GitHub App OAuth install), so it has to be done from the
 dashboard directly rather than from a headless shell. A few things it does *not* do for you:
 - **D1 migrations still aren't automatic.** A new file under `migrations/` (like
